@@ -1,0 +1,22 @@
+﻿# Build / distribution
+build/
+dist/
+*.exe
+*.pkg
+*.zip
+*.app
+*.dmg
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
