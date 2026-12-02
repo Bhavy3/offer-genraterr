@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
@@ -548,6 +549,52 @@ def _safe_filename(prefix, raw_name):
     cleaned = re.sub(r'\s+', '_', cleaned)
     return f"{prefix}_{cleaned or 'Document'}"
 
+def _find_libreoffice():
+    candidates = [
+        shutil.which('libreoffice'),
+        shutil.which('soffice'),
+    ]
+    if sys.platform == "win32":
+        candidates.extend([
+            r'C:\Program Files\LibreOffice\program\soffice.exe',
+            r'C:\Program Files (x86)\LibreOffice\program\soffice.exe',
+        ])
+    else:
+        candidates.extend([
+            '/usr/bin/libreoffice',
+            '/usr/bin/soffice',
+            '/usr/lib/libreoffice/program/soffice',
+            '/snap/bin/libreoffice',
+        ])
+    return next((path for path in candidates if path and os.path.exists(path)), None)
+
+def _run_libreoffice(converter, source_path, destination_path, output_dir):
+    lo_profile = os.path.join(output_dir, "lo_profile")
+    os.makedirs(lo_profile, exist_ok=True)
+    env = os.environ.copy()
+    env["HOME"] = output_dir
+    subprocess.run(
+        [
+            converter,
+            '--headless',
+            '--norestore',
+            f'-env:UserInstallation={Path(lo_profile).as_uri()}',
+            '--convert-to',
+            'pdf',
+            source_path,
+            '--outdir',
+            output_dir,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    if not os.path.exists(destination_path):
+        raise FileNotFoundError(f"LibreOffice completed without creating {destination_path}")
+    return True
+
 def _convert_docx_to_pdf(source_path, destination_path, output_dir):
     if sys.platform == "win32":
         try:
@@ -560,37 +607,18 @@ def _convert_docx_to_pdf(source_path, destination_path, output_dir):
             convert(source_path, destination_path)
             return True
         except Exception as first_error:
-            candidates = [
-                shutil.which('libreoffice'),
-                shutil.which('soffice'),
-            ]
-            for path in [r'C:\Program Files\LibreOffice\program\soffice.exe', r'C:\Program Files (x86)\LibreOffice\program\soffice.exe']:
-                if os.path.exists(path):
-                    candidates.append(path)
-
-            converter = next((path for path in candidates if path), None)
+            converter = _find_libreoffice()
             if not converter:
                 raise RuntimeError(f"Windows PDF conversion failed (ensure docx2pdf is installed or MS Word/LibreOffice is available). Inner Error: {first_error}") from first_error
-
-            subprocess.run(
-                [converter, '--headless', '--convert-to', 'pdf', source_path, '--outdir', output_dir],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            return True
+            return _run_libreoffice(converter, source_path, destination_path, output_dir)
     else:
-        converter = shutil.which('libreoffice') or shutil.which('soffice')
+        converter = _find_libreoffice()
         if not converter:
-            raise FileNotFoundError('LibreOffice/soffice was not found for PDF conversion.')
-
-        subprocess.run(
-            [converter, '--headless', '--convert-to', 'pdf', source_path, '--outdir', output_dir],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return True
+            raise FileNotFoundError(
+                'LibreOffice/soffice was not found for PDF conversion. '
+                'Ensure packages.txt (with libreoffice) is at the repository root and reboot/redeploy the app.'
+            )
+        return _run_libreoffice(converter, source_path, destination_path, output_dir)
 
 if generate_btn:
     import copy
