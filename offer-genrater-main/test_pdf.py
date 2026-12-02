@@ -1,18 +1,16 @@
 import os
+import tempfile
 import docx
-import win32com.client
 from docx2pdf import convert
 
-docx_path = os.path.abspath(r"c:\Users\IQ\OneDrive\Documents\padas 1\vibrant\offer genrater\test_pdf_local.docx")
-pdf_path = os.path.abspath(r"c:\Users\IQ\OneDrive\Documents\padas 1\vibrant\offer genrater\test_pdf_local.pdf")
+with tempfile.TemporaryDirectory() as tmpdir:
+    docx_path = os.path.join(tmpdir, "test_pdf_local.docx")
+    pdf_path = os.path.join(tmpdir, "test_pdf_local.pdf")
 
-doc = docx.Document()
-doc.add_paragraph("Test")
-doc.save(docx_path)
+    doc = docx.Document()
+    doc.add_paragraph("Test")
+    doc.save(docx_path)
 
-try:
     convert(docx_path, pdf_path)
-    print("Success docx2pdf, created:", pdf_path)
-except Exception as e:
-    import traceback
-    traceback.print_exc()
+    assert os.path.exists(pdf_path), "PDF was not created"
+    print("Success docx2pdf, created:", os.path.getsize(pdf_path), "bytes")

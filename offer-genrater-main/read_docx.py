@@ -11,4 +11,7 @@ def read_docx(path):
             print(f"  Row {j}: {[cell.text for cell in row.cells]}")
 
 if __name__ == '__main__':
+    if len(sys.argv) < 2:
+        print("Usage: python read_docx.py <path-to-docx>", file=sys.stderr)
+        sys.exit(1)
     read_docx(sys.argv[1])

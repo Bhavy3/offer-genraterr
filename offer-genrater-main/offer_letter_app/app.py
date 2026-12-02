@@ -1,9 +1,13 @@
 import streamlit as st
+import csv
 import datetime
+import html
 import io
 import json
 import os
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 
@@ -254,45 +258,136 @@ CONFIRMATION_TEMPLATE_PATH = _resolve_template("_Vibrant tech lab - kishan , het
 COMPLETION_TEMPLATE_PATH = _resolve_template("Chaitya shah  comp.docx")
 NEP_OFFER_TEMPLATE_PATH = _resolve_template("Patel Het AshokKumar offer .docx")
 HISTORY_FILE = os.path.join(DATA_DIR, "output", "offer_history.json")
+DB_FILE = os.path.join(DATA_DIR, "output", "offers.db")
 
 
-def load_offer_history():
-    if not os.path.exists(HISTORY_FILE):
-        return []
+def _infer_legacy_doc_type(entry):
+    if entry.get("doc_type"):
+        return entry["doc_type"]
+    if entry.get("student_name") == "Batch Confirmation":
+        return "Confirmation Letter"
+    if entry.get("college_name") == "-":
+        return "Completion Certificate"
+    return "Offer Letter"
+
+
+def _get_db_conn():
+    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
+    conn = sqlite3.connect(DB_FILE, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS offers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_type TEXT NOT NULL DEFAULT 'Offer Letter',
+            student_name TEXT NOT NULL,
+            college_name TEXT NOT NULL DEFAULT '',
+            enrollment_no TEXT NOT NULL DEFAULT '',
+            issue_date TEXT NOT NULL DEFAULT '',
+            start_date TEXT NOT NULL DEFAULT '',
+            end_date TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            saved_at TEXT NOT NULL
+        )
+    """)
+    if conn.execute("SELECT COUNT(*) FROM offers").fetchone()[0] == 0 and os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as handle:
+                legacy = json.load(handle)
+            if isinstance(legacy, list):
+                rows = [
+                    (
+                        _infer_legacy_doc_type(item),
+                        str(item.get("student_name", "")).strip(),
+                        str(item.get("college_name", "")).strip(),
+                        str(item.get("enrollment_no", "")).strip(),
+                        str(item.get("issue_date", "")).strip(),
+                        str(item.get("start_date", "")).strip(),
+                        str(item.get("end_date", "")).strip(),
+                        str(item.get("subject", "")).strip(),
+                        str(item.get("saved_at", "")).strip(),
+                    )
+                    for item in reversed(legacy)
+                    if isinstance(item, dict)
+                ]
+                conn.executemany(
+                    """INSERT INTO offers (doc_type, student_name, college_name, enrollment_no,
+                       issue_date, start_date, end_date, subject, saved_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+        except Exception:
+            pass
+    conn.commit()
+    return conn
+
+
+def load_offer_history(limit=None):
     try:
-        with open(HISTORY_FILE, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-        return data if isinstance(data, list) else []
+        with _get_db_conn() as conn:
+            sql = "SELECT id, doc_type, student_name, college_name, enrollment_no, issue_date, start_date, end_date, subject, saved_at FROM offers ORDER BY saved_at DESC, id DESC"
+            rows = conn.execute(f"{sql} LIMIT ?" if limit else sql, (limit,) if limit else ()).fetchall()
+            return [dict(r) for r in rows]
     except Exception:
         return []
 
+
 def save_offer_history(entry):
-    history = load_offer_history()
-    history.insert(0, entry)
-    os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
-    with open(HISTORY_FILE, "w", encoding="utf-8") as handle:
-        json.dump(history[:100], handle, indent=2)
+    with _get_db_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO offers (doc_type, student_name, college_name, enrollment_no,
+               issue_date, start_date, end_date, subject, saved_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                str(entry.get("doc_type", "Offer Letter")).strip(),
+                str(entry.get("student_name", "")).strip(),
+                str(entry.get("college_name", "")).strip(),
+                str(entry.get("enrollment_no", "")).strip(),
+                str(entry.get("issue_date", "")).strip(),
+                str(entry.get("start_date", "")).strip(),
+                str(entry.get("end_date", "")).strip(),
+                str(entry.get("subject", "")).strip(),
+                str(entry.get("saved_at") or datetime.datetime.now().isoformat(timespec="seconds")),
+            ),
+        )
+        conn.commit()
+        return cur.lastrowid
+
+
+def delete_offer_record(record_id):
+    with _get_db_conn() as conn:
+        cur = conn.execute("DELETE FROM offers WHERE id = ?", (int(record_id),))
+        conn.commit()
+        return cur.rowcount > 0
+
 
 def search_offer_history(query):
     term = (query or "").strip().lower()
     if not term:
         return load_offer_history()
-
-    results = []
-    for entry in load_offer_history():
-        text = " ".join([
-            entry.get("student_name", ""),
-            entry.get("enrollment_no", ""),
-            entry.get("college_name", ""),
-            entry.get("subject", ""),
-        ]).lower()
-        if term in text:
-            results.append(entry)
-    return results
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
+    try:
+        with _get_db_conn() as conn:
+            rows = conn.execute(
+                """SELECT id, doc_type, student_name, college_name, enrollment_no, issue_date,
+                          start_date, end_date, subject, saved_at
+                   FROM offers
+                   WHERE lower(student_name) LIKE ? ESCAPE '\\'
+                      OR lower(enrollment_no) LIKE ? ESCAPE '\\'
+                      OR lower(college_name) LIKE ? ESCAPE '\\'
+                      OR lower(subject) LIKE ? ESCAPE '\\'
+                      OR lower(doc_type) LIKE ? ESCAPE '\\'
+                   ORDER BY saved_at DESC, id DESC""",
+                (pattern, pattern, pattern, pattern, pattern),
+            ).fetchall()
+            return [dict(r) for r in rows]
+    except Exception:
+        return []
 
 main_right = st.columns([1.15, 0.85])[1]
 with main_right:
-    recent = load_offer_history()[:4]
+    recent = load_offer_history(limit=4)
     st.markdown("""
     <div class='glass-card'>
       <h3 style='margin-top:0;'>Recently Saved</h3>
@@ -301,7 +396,10 @@ with main_right:
     """, unsafe_allow_html=True)
     if recent:
         for item in recent:
-            st.markdown(f"<div class='metric-box'><div class='metric-label'>{item.get('student_name', 'Unknown')}</div><div class='metric-value'>{item.get('enrollment_no', '-')}</div></div>", unsafe_allow_html=True)
+            name_html = html.escape(str(item.get('student_name', 'Unknown')))
+            type_html = html.escape(str(item.get('doc_type', 'Offer Letter')))
+            eno_html = html.escape(str(item.get('enrollment_no', '-')))
+            st.markdown(f"<div class='metric-box'><div class='metric-label'>{name_html} • {type_html}</div><div class='metric-value'>{eno_html}</div></div>", unsafe_allow_html=True)
     else:
         st.info("Generate an offer letter to populate this section.")
 
@@ -375,7 +473,7 @@ with st.sidebar:
             {"No": 1, "Student Name": "Varsani Jenish", "Enrollment Number": "202312101801"},
             {"No": 2, "Student Name": "", "Enrollment Number": ""},
         ]
-        students_data = st.data_editor(default_data, num_rows="dynamic", use_container_width=True)
+        students_data = st.data_editor(default_data, num_rows="dynamic", width="stretch")
         
         uploaded_file = None
 
@@ -408,20 +506,26 @@ with st.sidebar:
         if matches:
             st.caption(f"{len(matches)} record(s) found")
             for item in matches[:8]:
-                st.markdown(f"- **{item.get('student_name', 'Unknown')}**\n  ENO: {item.get('enrollment_no', '-')}\n  College: {item.get('college_name', '-')}", unsafe_allow_html=True)
+                name_html = html.escape(str(item.get('student_name', 'Unknown')))
+                eno_html = html.escape(str(item.get('enrollment_no', '-')))
+                college_html = html.escape(str(item.get('college_name', '-')))
+                type_html = html.escape(str(item.get('doc_type', 'Offer Letter')))
+                st.markdown(f"- **{name_html}** ({type_html})\n  ENO: {eno_html}\n  College: {college_html}", unsafe_allow_html=True)
         else:
             st.info("No saved offer record matches your search.")
     else:
-        recent = load_offer_history()[:5]
+        recent = load_offer_history(limit=5)
         if recent:
             st.caption("Recent saved records")
             for item in recent:
-                st.markdown(f"- **{item.get('student_name', 'Unknown')}**  •  ENO: {item.get('enrollment_no', '-')}", unsafe_allow_html=True)
+                name_html = html.escape(str(item.get('student_name', 'Unknown')))
+                eno_html = html.escape(str(item.get('enrollment_no', '-')))
+                st.markdown(f"- **{name_html}**  •  ENO: {eno_html}", unsafe_allow_html=True)
         else:
             st.caption("No saved records yet. Generate one to populate this list.")
 
     st.divider()
-    generate_btn = st.button(f"🚀 Generate {doc_type}", type="primary", use_container_width=True)
+    generate_btn = st.button(f"🚀 Generate {doc_type}", type="primary", width="stretch")
 
 # ===================== GENERATION =====================
 def _load_docx(default_path, uploaded):
@@ -438,6 +542,11 @@ def _replace_runs(paragraph, replacements):
 
 def _clean_cell(val):
     return "" if val is None else str(val).strip()
+
+def _safe_filename(prefix, raw_name):
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '_', (raw_name or "").strip()).strip(" .")
+    cleaned = re.sub(r'\s+', '_', cleaned)
+    return f"{prefix}_{cleaned or 'Document'}"
 
 def _convert_docx_to_pdf(source_path, destination_path, output_dir):
     if sys.platform == "win32":
@@ -499,6 +608,11 @@ if generate_btn:
         warning_msg = None
 
         if doc_type == "Offer Letter":
+            student_name = student_name.strip()
+            if not student_name:
+                raise ValueError("Student Full Name cannot be empty.")
+            if end_date_obj < start_date_obj:
+                warning_msg = "Ending Date is earlier than Starting Date."
             doc = _load_docx(DEFAULT_TEMPLATE_PATH, uploaded_file)
             student_name_upper = student_name.upper()
 
@@ -589,7 +703,7 @@ if generate_btn:
                             r.text = r.text.replace('ALAN BIJO', student_name_upper)
                             r.bold = True
 
-            final_filename = f"Offer_Letter_{student_name.replace(' ', '_')}"
+            final_filename = _safe_filename("Offer_Letter", student_name)
 
         elif doc_type == "Confirmation Letter":
             doc = _load_docx(CONFIRMATION_TEMPLATE_PATH, None)
@@ -601,6 +715,9 @@ if generate_btn:
                     eno = _clean_cell(row.get('Enrollment Number'))
                     if name or eno:
                         clean_students.append((name, eno))
+
+            if not clean_students:
+                raise ValueError("Please enter at least one student name or enrollment number.")
 
             if len(clean_students) > 3:
                 warning_msg = "Confirmation Letter template has 3 table rows; only the first 3 students were included."
@@ -730,6 +847,11 @@ if generate_btn:
             final_filename = f"Confirmation_Letter_{issue_date.replace('/','_')}"
 
         elif doc_type == "Completion Certificate":
+            student_name = student_name.strip()
+            if not student_name:
+                raise ValueError("Student Full Name cannot be empty.")
+            if end_date_obj < start_date_obj:
+                warning_msg = "Ending Date is earlier than Starting Date."
             doc = _load_docx(COMPLETION_TEMPLATE_PATH, uploaded_file)
 
             student_name_to_save = student_name
@@ -762,9 +884,14 @@ if generate_btn:
                     r_subj.font.name = "Arial Black"
                     p.add_run(f" conducted by Vibrant Technology from {start_date} to {end_date} at 801, Silicon Tower, Law Garden, opp. Axis Bank, Ellisbridge, Ahmedabad.")
 
-            final_filename = f"Completion_Certificate_{student_name.replace(' ', '_')}"
+            final_filename = _safe_filename("Completion_Certificate", student_name)
 
         elif doc_type == "120 Hr Internship":
+            student_name = student_name.strip()
+            if not student_name:
+                raise ValueError("Student Full Name cannot be empty.")
+            if end_date_obj < start_date_obj:
+                warning_msg = "Ending Date is earlier than Starting Date."
             doc = _load_docx(NEP_OFFER_TEMPLATE_PATH, uploaded_file)
 
             student_name_to_save = student_name
@@ -808,10 +935,18 @@ if generate_btn:
                                 p.runs[i].text = ""
                 elif 'Python' in p.text:
                     _replace_runs(p, [('Python', subject)])
+                    if 'Python' in p.text and p.runs:
+                        p.runs[0].text = p.text.replace('Python', subject)
+                        for i in range(1, len(p.runs)):
+                            p.runs[i].text = ""
                 elif '4/12/2026' in p.text or '28/02/2027' in p.text:
                     _replace_runs(p, [('4/12/2026', start_date), ('28/02/2027', end_date)])
+                    if ('4/12/2026' in p.text or '28/02/2027' in p.text) and p.runs:
+                        p.runs[0].text = p.text.replace('4/12/2026', start_date).replace('28/02/2027', end_date)
+                        for i in range(1, len(p.runs)):
+                            p.runs[i].text = ""
 
-            final_filename = f"120Hr_Offer_Letter_{student_name.replace(' ', '_')}"
+            final_filename = _safe_filename("120Hr_Offer_Letter", student_name)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             unique_name = uuid.uuid4().hex
@@ -840,6 +975,7 @@ if generate_btn:
             "warning": warning_msg,
             "logged": False,
             "history_entry": {
+                "doc_type": doc_type,
                 "student_name": student_name_to_save,
                 "college_name": college_name_to_save,
                 "enrollment_no": enrollment_no_to_save,
@@ -851,6 +987,9 @@ if generate_btn:
             },
         }
 
+    except ValueError as e:
+        st.session_state.pop("generated_doc", None)
+        st.error(str(e))
     except Exception as e:
         st.session_state.pop("generated_doc", None)
         st.error(f"Error: {e}")
@@ -882,7 +1021,7 @@ if generated_doc:
                 data=final_pdf,
                 file_name=f"{final_filename}.pdf",
                 mime="application/pdf",
-                use_container_width=True,
+                width="stretch",
                 on_click=log_download
             )
         with col2:
@@ -891,7 +1030,7 @@ if generated_doc:
                 data=final_docx,
                 file_name=f"{final_filename}.docx",
                 mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                use_container_width=True,
+                width="stretch",
                 on_click=log_download
             )
         st.info("Live PDF Preview")
@@ -905,7 +1044,7 @@ if generated_doc:
             data=final_docx,
             file_name=f"{final_filename}.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            use_container_width=True,
+            width="stretch",
             on_click=log_download
         )
         st.warning("⚠️ Live PDF preview failed.")
@@ -916,3 +1055,39 @@ if generated_doc:
 else:
     st.info("Fill details on the left sidebar and click **Generate**")
     st.caption("Made for clean text replacement using native DOCX formatting")
+
+# ===================== DATABASE RECORDS =====================
+with st.expander("🗄️ Database Records", expanded=False):
+    all_records = load_offer_history()
+    if all_records:
+        filter_options = ["All", "Offer Letter", "120 Hr Internship", "Confirmation Letter", "Completion Certificate"]
+        selected_filter = st.selectbox("Filter by Document Type", filter_options, key="db_filter_type")
+        filtered_records = all_records if selected_filter == "All" else [r for r in all_records if r.get("doc_type") == selected_filter]
+        st.caption(f"Showing {len(filtered_records)} of {len(all_records)} stored record(s)")
+        st.dataframe(filtered_records, width="stretch", hide_index=True)
+
+        csv_buf = io.StringIO()
+        fieldnames = ["id", "doc_type", "student_name", "enrollment_no", "college_name", "subject", "issue_date", "start_date", "end_date", "saved_at"]
+        writer = csv.DictWriter(csv_buf, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(filtered_records)
+
+        col_exp, col_del_id, col_del_btn = st.columns([1.2, 1.8, 1])
+        with col_exp:
+            st.download_button(
+                label="📤 Export CSV",
+                data=csv_buf.getvalue().encode("utf-8"),
+                file_name="offers_database.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+        if filtered_records:
+            id_labels = {r["id"]: f"#{r['id']} — {r['student_name']} ({r['doc_type']})" for r in filtered_records}
+            with col_del_id:
+                del_id = st.selectbox("Select record to remove", list(id_labels.keys()), format_func=lambda rid: id_labels[rid], key="db_delete_id", label_visibility="collapsed")
+            with col_del_btn:
+                if st.button("🗑️ Delete Record", key="db_delete_btn", width="stretch"):
+                    delete_offer_record(del_id)
+                    st.rerun()
+    else:
+        st.info("No records stored in the database yet.")
